@@ -348,13 +348,24 @@ export function formatTurnUsage(
 			: undefined;
 	const seconds =
 		items.has("turn.time") && summary.elapsedMs !== undefined ? formatDuration(summary.elapsedMs) : undefined;
-	const counted = items.has("turn.tokens");
-	const text = [seconds, counted ? `${formatNumber(tokens)} tok` : undefined, cost].filter(part => part !== undefined);
+	const counted = items.has("turn.tokens") && tokens > 0;
+	const effort = items.has("turn.effort") ? summary.effort : undefined;
+	let label: string | undefined;
+	if (effort) {
+		const symbols = currentTheme().symbols;
+		const icon = symbols
+			.symbol(effort.level === "off" ? "status.disabled" : `thinking.${effort.level}`)
+			.split(" ")[0];
+		label = `${icon} ${effort.auto ? "Auto" : "Effort"}: ${effort.level}`;
+	}
+	const text = [seconds, counted ? `${formatNumber(tokens)} tok` : undefined, cost, label].filter(
+		part => part !== undefined,
+	);
 	if (text.length === 0) return undefined;
 	const exact = counted
 		? `${tokens.toLocaleString("en-US")} tokens (${summary.input.toLocaleString("en-US")} in · ${summary.output.toLocaleString("en-US")} out)`
 		: undefined;
-	const title = [seconds, exact, cost].filter(part => part !== undefined).join(" · ");
+	const title = [seconds, exact, cost, label].filter(part => part !== undefined).join(" · ");
 	return { text: `${text.join(" · ")} this turn`, title: `This turn: ${title}` };
 }
 

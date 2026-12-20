@@ -1803,6 +1803,8 @@ export interface RefusalTimeline {
 
 export interface AssistantMessage {
 	role: "assistant";
+	/** Effective effort at request start, retained for transcript replay. */
+	turnEffort?: { level: Effort | "off"; auto: boolean };
 	content: (
 		| TextContent
 		| ThinkingContent

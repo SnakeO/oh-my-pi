@@ -7,6 +7,7 @@ export const USAGE_ITEMS = [
 	"turn.time",
 	"turn.tokens",
 	"turn.cost",
+	"turn.effort",
 	"request.stamp",
 	"request.delta",
 	"request.duration",
@@ -96,6 +97,7 @@ export function requestUsage(
 
 /** A finished turn's totals, the native `omp.turn.usage` line under its last answer. */
 export interface TurnUsageSummary {
+	readonly effort?: AssistantMessage["turnEffort"];
 	/** Prompt→yield wall time; undefined when either end is unknown. */
 	readonly elapsedMs: number | undefined;
 	/**
@@ -170,9 +172,10 @@ export class TurnUsageTally {
 		this.#cost += usage.cost.total;
 		if (message.stopReason === "toolUse") return undefined;
 		const summary =
-			this.#input + this.#output > 0 || this.#cost > 0
+			this.#input + this.#output > 0 || this.#cost > 0 || message.turnEffort !== undefined
 				? {
 						elapsedMs: turnElapsedMs(this.#startedAt, message),
+						effort: message.turnEffort,
 						input: this.#input,
 						output: this.#output,
 						cost: this.#cost,

@@ -341,6 +341,26 @@ describe("AgentSession role model thinking behavior", () => {
 		expectAuto(Effort.Medium, Effort.Medium);
 	});
 
+	it("saves the resolved Auto effort on the completed reply, even when the next turn is manual", async () => {
+		const mock = createMockModel({ provider: "anthropic", handler: async () => ({ content: ["ack"] }) });
+		createSession({ model: sonnet45(), auto: true, streamFn: mock.stream });
+		classifier().mockResolvedValue(Effort.Low);
+		await session.prompt("Say hello");
+		await session.waitForIdle();
+		session.setThinkingLevel(Effort.High);
+		await session.prompt("Say hello again");
+		await session.waitForIdle();
+		const saved = session.sessionManager
+			.getEntries()
+			.flatMap(entry =>
+				entry.type === "message" && entry.message.role === "assistant" ? [entry.message.turnEffort] : [],
+			);
+		expect(saved).toEqual([
+			{ level: Effort.Low, auto: true },
+			{ level: Effort.High, auto: false },
+		]);
+	});
+
 	it("does not record late classifier usage in a replacement session after abort", async () => {
 		const { model } = autoSession();
 		await promptWhileClassifying(

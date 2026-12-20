@@ -6088,6 +6088,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#pendingNextTurnMessages = this.#pendingNextTurnMessages.filter(message => !dropped.has(message));
 	}
 
+	#requestEffort: AssistantMessage["turnEffort"];
+
 	/**
 	 * Synchronous bookkeeping for an agent event, run by {@link #processAgentEvent} before its first await.
 	 * Returns the hidden thinking a user interrupt demoted off an assistant `message_end`, to persist.
@@ -6274,6 +6276,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// background subagent holds a live reading by the time it is focused and
 		// the main session's reading survives focus round-trips.
 		if (event.type === "message_start" && event.message.role === "assistant") {
+			const level = this.thinkingLevel;
+			this.#requestEffort =
+				this.model?.reasoning && level && level !== "inherit" ? { level, auto: this.isAutoThinking } : undefined;
 			this.tokenRate.begin(event.message.timestamp);
 		} else if (event.type === "message_update" && event.message.role === "assistant") {
 			const delta = event.assistantMessageEvent;
@@ -6282,6 +6287,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		} else if (event.type === "message_end" && event.message.role === "assistant") {
 			const assistant = event.message as AssistantMessage;
+			if (this.#requestEffort) assistant.turnEffort ??= this.#requestEffort;
+			this.#requestEffort = undefined;
 			this.tokenRate.end(
 				assistant.usage.output,
 				assistant.duration !== undefined ? assistant.timestamp + assistant.duration : undefined,

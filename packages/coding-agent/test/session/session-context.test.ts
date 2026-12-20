@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { type AssistantMessage, Effort } from "@oh-my-pi/pi-ai";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import {
 	type CompactionSummaryMessage,
@@ -78,6 +78,32 @@ function shape(messages: AgentMessage[]): string[] {
 }
 
 const transcript: BuildSessionContextOptions = { transcript: true };
+
+it("restores prior replies' effort from branch changes without modifying messages or model context", () => {
+	const reply = () => assistant("stop", [{ type: "text", text: "done" }]);
+	const entries = chain(
+		user("unknown"),
+		reply(),
+		{ entry: { type: "thinking_level_change", configured: "auto", thinkingLevel: "high" } },
+		user("first"),
+		reply(),
+		user("unchanged"),
+		reply(),
+		{ entry: { type: "thinking_level_change", configured: "low", thinkingLevel: "low" } },
+		user("manual"),
+		reply(),
+		{ ...reply(), turnEffort: { level: "off", auto: false } } as AssistantMessage,
+	);
+	const levels = (opts?: BuildSessionContextOptions) =>
+		buildSessionContext(entries, undefined, undefined, opts).messages.flatMap(m =>
+			m.role === "assistant" ? [m.turnEffort] : [],
+		);
+	const auto = { level: Effort.High, auto: true };
+	const manual = { level: Effort.Low, auto: false };
+	const stamped = { level: "off", auto: false } as const;
+	expect(levels(transcript)).toEqual([undefined, auto, auto, manual, stamped]);
+	expect(levels()).toEqual([undefined, undefined, undefined, undefined, stamped]);
+});
 
 describe("buildSessionContext experimental rollover", () => {
 	const steer = (content: string) => ({ role: "user", content, timestamp: 1, steering: true }) as const;

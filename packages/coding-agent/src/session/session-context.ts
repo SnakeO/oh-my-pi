@@ -16,6 +16,7 @@ import {
 import { V2_RETAINED_MESSAGE_TOKEN_BUDGET } from "@oh-my-pi/pi-agent-core/compaction/compaction-v2-streaming";
 import {
 	coerceServiceTierByFamily,
+	type AssistantMessage,
 	type Model,
 	type TextContent,
 	type OpenAIResponsesHistoryPayload,
@@ -23,6 +24,7 @@ import {
 } from "@oh-my-pi/pi-ai";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { parseThinkingLevel } from "../thinking/levels";
 import * as prompt from "@oh-my-pi/pi-utils/prompt";
 import {
 	createBranchSummaryMessage,
@@ -530,11 +532,19 @@ export function buildBranchContext(
 	let thinkingFromFallbackHop = false;
 	let hasSavedThinkingEntry = false;
 	let previous: SessionEntry | undefined;
+	// Older transcripts only recorded changes, sometimes before the retained history.
+	// Read the whole selected branch, never the current session's level or a judge's proposal.
+	let recordedEffort: AssistantMessage["turnEffort"];
+	let legacyEfforts: Map<SessionEntry, NonNullable<AssistantMessage["turnEffort"]>> | undefined;
 
 	for (const entry of path) {
 		if (entry.type === "thinking_level_change") {
 			thinkingLevel = entry.thinkingLevel ?? "off";
 			configuredThinkingLevel = entry.configured ?? entry.thinkingLevel ?? undefined;
+			if (options?.transcript) {
+				const level = parseThinkingLevel(thinkingLevel);
+				recordedEffort = level && level !== "inherit" ? { level, auto: entry.configured === "auto" } : undefined;
+			}
 			thinkingFromFallbackHop = previous?.type === "model_change" && previous.resolvedModelIsFallback === true;
 			if (!thinkingFromFallbackHop) hasSavedThinkingEntry = true;
 		} else if (entry.type === "model_change") {
@@ -554,6 +564,9 @@ export function buildBranchContext(
 		} else if (entry.type === "service_tier_change") {
 			serviceTier = coerceServiceTierByFamily(entry.serviceTier);
 		} else if (entry.type === "message" && entry.message.role === "assistant") {
+			if (recordedEffort && !entry.message.turnEffort && entry.message.stopReason !== "toolUse") {
+				(legacyEfforts ??= new Map()).set(entry, recordedEffort);
+			}
 			// Legacy fallback: infer default model from assistant messages only
 			// when no explicit `model_change` (role=default) entry has been
 			// recorded yet. Newer sessions always record an explicit default
@@ -673,7 +686,10 @@ export function buildBranchContext(
 			) {
 				return;
 			}
-			pushMessage(entry.message);
+			const effort = legacyEfforts?.get(entry);
+			pushMessage(
+				effort && entry.message.role === "assistant" ? { ...entry.message, turnEffort: effort } : entry.message,
+			);
 		} else if (entry.type === "custom_message") {
 			if (
 				!options?.transcript &&

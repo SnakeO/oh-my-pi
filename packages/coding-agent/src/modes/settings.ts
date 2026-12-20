@@ -1068,6 +1068,11 @@ export const cfgDisplayUsageItems = register({
 			{ value: "turn.time", label: "Turn time", description: "Prompt to yield, tool calls included" },
 			{ value: "turn.tokens", label: "Turn tokens", description: "Prompt and output tokens of every request" },
 			{ value: "turn.cost", label: "Turn cost" },
+			{
+				value: "turn.effort",
+				label: "Thinking level",
+				description: "Effort chosen for the final reply, including Auto",
+			},
 			{ value: "request.stamp", label: "Request time", description: "When the request finished" },
 			{ value: "request.delta", label: "Request delta", description: "Prompt to this request (Δ)" },
 			{ value: "request.duration", label: "Request duration", description: "How long this API call took" },

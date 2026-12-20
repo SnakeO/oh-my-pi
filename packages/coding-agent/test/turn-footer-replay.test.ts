@@ -52,7 +52,9 @@ afterAll(() => resetSettingsForTest());
 
 describe("rebuilt transcript turn footers", () => {
 	it("gives every turn's answer its footer, with that turn's totals", () => {
-		const ctx = createInteractiveModeContext();
+		const ctx = createInteractiveModeContext({
+			settings: Settings.isolated({ "display.usage.items": ["turn.time", "turn.tokens", "turn.effort"] }),
+		});
 		const helpers = new UiHelpers(ctx);
 		ctx.addMessageToChat = (message, options) => helpers.addMessageToChat(message, options);
 		helpers.renderSessionContext({
@@ -67,9 +69,9 @@ describe("rebuilt transcript turn footers", () => {
 					isError: false,
 					timestamp: AT + 2_000,
 				} as unknown as AgentMessage,
-				assistant("One file: a.txt.", 2_000, 20, AT + 3_000),
+				{ ...assistant("One file: a.txt.", 2_000, 20, AT + 3_000), turnEffort: { level: "high", auto: true } },
 				user("thanks", AT + 10_000),
-				assistant("Anytime.", 500, 5, AT + 11_000),
+				{ ...assistant("Anytime.", 500, 5, AT + 11_000), turnEffort: { level: "off", auto: false } },
 			],
 		} as unknown as SessionContext);
 
@@ -102,10 +104,31 @@ describe("rebuilt transcript turn footers", () => {
 			})
 			.filter(lines => lines.some(line => line.endsWith("this turn")));
 		const clock = currentTheme().symbols.symbol("icon.time");
+		const symbols = currentTheme().symbols;
+		const high = `${symbols.symbol("thinking.high").split(" ")[0]} Auto: high`;
 		expect(painted.map(lines => lines.slice(-2))).toEqual([
-			["One file: a.txt.", `${clock} 4.0s · 3K tok this turn`],
-			["Anytime.", `${clock} 2.0s · 505 tok this turn`],
+			["One file: a.txt.", `${clock} 4.0s · 3K tok · ${high} this turn`],
+			["Anytime.", `${clock} 2.0s · 505 tok · ${symbols.symbol("status.disabled")} Effort: off this turn`],
 		]);
+	});
+
+	it("shows effort when a provider does not report token usage", () => {
+		const ctx = createInteractiveModeContext({
+			settings: Settings.isolated({ "display.usage.items": ["turn.tokens", "turn.effort"] }),
+		});
+		const helpers = new UiHelpers(ctx);
+		ctx.addMessageToChat = (message, options) => helpers.addMessageToChat(message, options);
+		helpers.renderSessionContext({
+			messages: [user("hi", AT), { ...assistant("Hello.", 0, 0, AT + 1), turnEffort: { level: "low", auto: true } }],
+		} as unknown as SessionContext);
+		const screen = createTestTerminal(() => ({ main: ctx.shell.transcript.blocks().map(block => block.node) }), {
+			columns: 80,
+			rows: 25,
+		})
+			.screen()
+			.join("\n");
+		expect(screen).toContain("Auto: low this turn");
+		expect(screen).not.toContain("0 tok");
 	});
 
 	it("counts orchestration tokens in the request row as in the turn footer", () => {
