@@ -48,6 +48,7 @@ import type { RewindOpen } from "./view-model/overlays/rewind-selector";
 import type { ForeignSessionSource } from "../session/foreign-session-store";
 import type { HistoryStorage } from "../session/history-storage";
 import type { SessionContext } from "../session/session-context";
+import type { SessionEntry } from "../session/session-entries";
 import type { SessionContinuation } from "../session/session-listing";
 import type { SessionManager } from "../session/session-manager";
 import type { CacheInvalidation } from "../session/transcript/cache-invalidation-marker";
@@ -418,6 +419,8 @@ export interface CwdChangeOptions {
 
 export interface RenderSessionContextOptions {
 	updateFooter?: boolean;
+	/** Branch snapshot paired with a full replay, before any messages are filtered for display. */
+	expandedBranch?: readonly SessionEntry[];
 	/** Tool calls whose existing live block remains the sole render owner across a rebuild. */
 	preservedLiveToolCallIds?: ReadonlySet<string>;
 }
@@ -425,6 +428,8 @@ export interface RenderSessionContextOptions {
 export interface RenderInitialMessagesOptions {
 	preserveExistingChat?: boolean;
 	clearTerminalHistory?: boolean;
+	/** Show every user prompt, including pre-compaction history, for this replay only. */
+	expandHistory?: boolean;
 	/**
 	 * The transcript is another chat (another agent's): Tern starts the view at its end instead of
 	 * holding the old reading position.

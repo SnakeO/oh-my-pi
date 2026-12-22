@@ -40,6 +40,7 @@ import type {
 	ExtensionUIDialogOptions,
 	ExtensionUISearchSource,
 	ExtensionUISelectItem,
+	ExtensionUserMessages,
 	ExtensionWidgetContent,
 	ExtensionWidgetOptions,
 	SendMessageHandler,
@@ -51,11 +52,14 @@ import { extensionLinkClicksAvailable } from "../../extensibility/extensions/lin
 import type { ExtensionHostUIContext } from "../../extensibility/extensions/runner";
 import type { ExtensionUiHost } from "../../extensibility/extensions/render-types";
 import { cfgExtensionAssistantTextRenderers } from "../../extensibility/settings";
+import { AgentLifecycleManager } from "../../registry/agent-lifecycle";
+import { type AgentRef, AgentRegistry } from "../../registry/agent-registry";
 import { cfgToolsApprovalKeys } from "../../tools/settings";
 import type { ComposerOwner, InteractiveModeContext, InteractiveSelectorDialogOptions } from "../../modes/types";
 import type { SessionUiTeardown } from "../../session/agent-session";
 import { computeSessionContextBreakdownWithSavings } from "../../session/context-usage-runtime";
 import { normalizeCustomMessagePayload, USER_INTERRUPT_LABEL } from "../../session/messages";
+import { userMessageLabel } from "../../session/transcript/transcript-entry";
 import { launchTerminal } from "../../subprocess/terminal-launch";
 import { approvalAnswerForChoice, approvalChoiceLabels, approvalOnceLabel } from "../../tools/approval";
 import {
@@ -107,6 +111,7 @@ import { getEditorCommand, openInEditor } from "../../utils/external-editor";
 import { disambiguateDisplayLabels, sanitizeCarriageReturns } from "../../utils/render-utils";
 import { type BlockedKind, type DialogKind, holdBlockedStatus } from "../../utils/run-status";
 import { setExtensionTerminalTitle, setSessionTerminalTitle } from "../../utils/title-generator";
+import { cfgTuiScreen } from "../settings";
 import {
 	type AskDialogPrompt,
 	type AskDialogPromptDraft,
@@ -227,6 +232,17 @@ export class ExtensionUiController {
 	 */
 	#denyingSteering: readonly AgentMessage[] | undefined;
 	#toolUIContext: ExtensionUIContext | undefined;
+	readonly #userMessages = new WeakMap<
+		InteractiveModeContext["viewSession"],
+		{
+			manager: InteractiveModeContext["viewSession"]["sessionManager"];
+			guest: boolean;
+			canRewind: boolean;
+			snapshot: ExtensionUserMessages;
+		}
+	>();
+	#messageRequest = 0;
+	#openingRewind = false;
 	constructor(private ctx: InteractiveModeContext) {}
 
 	/** Ctrl+G in a dialog editor: the editor gets the terminal, the TUI stops rendering and reading keys until it exits. */
@@ -296,7 +312,10 @@ export class ExtensionUiController {
 			setWorkingMessage: message => this.ctx.setWorkingMessage(message),
 			setWidget: (key, content, options) => this.setHookWidget(key, content, options),
 			setSidebar: (key, factory, options) => this.#setSidebar(key, factory, options),
+			listUserMessages: () => this.#listUserMessages(),
+			navigateUserMessage: (sessionId, entryId, action) => this.#navigateUserMessage(sessionId, entryId, action),
 			focusAgent: id => (id === undefined ? this.ctx.unfocusSession() : this.ctx.focusAgentSession(id)),
+			closeAgent: id => this.#closeAgent(id),
 			setOwnedWidget: (owner, key, content, options) => this.setHookWidget(key, content, options, owner),
 			setTitle: title => setExtensionTerminalTitle(title),
 			custom: (factory, options) => this.showHookCustom(factory, options),
@@ -566,6 +585,148 @@ export class ExtensionUiController {
 		);
 	}
 
+	#canRewind(view: InteractiveModeContext["viewSession"]): boolean {
+		return (
+			view === this.ctx.session &&
+			view.sessionManager === this.ctx.sessionManager &&
+			!this.ctx.collabGuest &&
+			!this.ctx.collabHost
+		);
+	}
+
+	readonly #killedAgents = new WeakSet<AgentRef>();
+
+	/** Kill a subagent subtree deepest first, retaining transcripts for explicit reopen. */
+	async #closeAgent(id: string): Promise<boolean> {
+		const registry = AgentRegistry.global();
+		const root = registry.get(id);
+		if (!root || root.kind !== "sub" || this.#killedAgents.has(root)) return false;
+		const refs: AgentRef[] = [];
+		const seen = new Set<string>();
+		const visit = (ref: AgentRef): void => {
+			if (seen.has(ref.id)) return;
+			seen.add(ref.id);
+			refs.push(ref);
+			for (const child of registry.list()) {
+				if (child.kind === "sub" && child.parentId === ref.id) visit(child);
+			}
+		};
+		visit(root);
+		refs.reverse();
+		const lifecycle = AgentLifecycleManager.global();
+		for (const ref of refs) {
+			if (registry.get(id) !== root) return false;
+			if (registry.get(ref.id) !== ref || this.#killedAgents.has(ref)) continue;
+			if (ref.status === "running" && ref.session) {
+				try {
+					await ref.session.abort({ reason: USER_INTERRUPT_LABEL });
+				} catch (error) {
+					logger.warn("closeAgent: abort failed", { id: ref.id, error: errorMessage(error) });
+				}
+			}
+			// Abort may have handed the name to another generation.
+			if (registry.get(id) !== root) return false;
+			if (registry.get(ref.id) !== ref) continue;
+			if (await lifecycle.release(ref.id, ref, { tombstone: true })) this.#killedAgents.add(ref);
+		}
+		return registry.get(id) === root && this.#killedAgents.has(root);
+	}
+
+	#listUserMessages(): ExtensionUserMessages {
+		const view = this.ctx.viewSession;
+		const manager = view.sessionManager;
+		const sessionId = manager.getSessionId();
+		const leafId = manager.getLeafId();
+		const guest = !!this.ctx.collabGuest;
+		const canRewind = this.#canRewind(view);
+		const cached = this.#userMessages.get(view);
+		if (
+			cached?.manager === manager &&
+			cached.guest === guest &&
+			cached.canRewind === canRewind &&
+			cached.snapshot.sessionId === sessionId &&
+			cached.snapshot.leafId === leafId
+		) {
+			return cached.snapshot;
+		}
+		const rows: ExtensionUserMessages["rows"][number][] = [];
+		if (!guest) {
+			for (const entry of manager.getBranch()) {
+				if (entry.type === "message" && entry.message.role === "user") {
+					rows.push({ id: entry.id, label: userMessageLabel(entry), canRewind });
+				}
+			}
+		}
+		const snapshot = { sessionId, leafId, rows };
+		this.#userMessages.set(view, { manager, guest, canRewind, snapshot });
+		return snapshot;
+	}
+
+	async #navigateUserMessage(sessionId: string, entryId: string, action: "jump" | "rewind"): Promise<boolean> {
+		const { shell, viewSession: view } = this.ctx;
+		const manager = view.sessionManager;
+		const unavailable = () => {
+			this.#userMessages.delete(view);
+			return false;
+		};
+		if (
+			this.#openingRewind ||
+			!shell.host ||
+			shell.native() ||
+			shell.overlays.open() ||
+			shell.rightSidebar.peek()?.fullscreen ||
+			cfgTuiScreen.get(this.ctx.settings) !== "fullscreen"
+		) {
+			return unavailable();
+		}
+		const request = ++this.#messageRequest;
+		// Never trust a painted row or getEntry alone: an old branch still has its entries.
+		const target = () => {
+			if (
+				request !== this.#messageRequest ||
+				this.ctx.collabGuest ||
+				this.ctx.viewSession !== view ||
+				view.sessionManager !== manager ||
+				manager.getSessionId() !== sessionId
+			) {
+				return;
+			}
+			const entry = manager.getBranch().find(item => item.id === entryId);
+			return entry?.type === "message" && entry.message.role === "user" ? entry : undefined;
+		};
+		const entry = target();
+		if (!entry) return unavailable();
+		if (action === "rewind") {
+			if (!this.#canRewind(view)) return unavailable();
+			this.#openingRewind = true;
+			try {
+				await this.ctx.showUserMessageSelector({ startAt: entry.id });
+				if (!this.#canRewind(view) || !target() || !shell.overlays.open()) return unavailable();
+				return true;
+			} finally {
+				this.#openingRewind = false;
+			}
+		}
+
+		const scroll = (message: AgentMessage) => {
+			const block = this.ctx.transcriptBlocks.get(message);
+			return !!block && shell.scrollTranscript({ node: block.node });
+		};
+		if (scroll(entry.message)) return true;
+		// A collapsed prefix or a detached block needs one full, display-only replay.
+		const replay = { committed: false };
+		await this.ctx.renderInitialMessages({
+			clearTerminalHistory: true,
+			expandHistory: true,
+			onCommit: () => {
+				replay.committed = true;
+			},
+		});
+		const mounted = replay.committed && target();
+		if (!mounted || shell.overlays.open() || !scroll(mounted.message)) return unavailable();
+		return true;
+	}
+
 	#setSidebar(key: string, factory: ExtensionSidebarFactory | undefined, options?: ExtensionSidebarOptions): void {
 		const slot = options?.side === "right" ? this.ctx.shell.rightSidebar : this.ctx.shell.sidebar;
 		if (!factory && slot.peek()?.key !== key) return;
@@ -640,6 +801,7 @@ export class ExtensionUiController {
 					}
 				}),
 			onMouse: guard(view.onMouse),
+			onInterrupt: guard<void>(view.onInterrupt),
 			onResize: guard(view.onResize),
 		};
 		slot.set(panel);
@@ -1943,6 +2105,8 @@ export class ExtensionUiController {
 
 	/** Park the outgoing conversation's widgets, sidebars and input listeners; see `onBeforeSessionSwitchHooks`. */
 	#stageSessionSwitchTeardown(): SessionUiTeardown {
+		this.#messageRequest++;
+		this.#userMessages.delete(this.ctx.viewSession);
 		const outgoingListeners = new Set(this.#extensionTerminalInputEntries);
 		for (const entry of outgoingListeners) {
 			entry.active = false;

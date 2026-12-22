@@ -100,6 +100,7 @@ export type TranscriptScroll =
 	| "half-down"
 	| "previous-prompt"
 	| "next-prompt"
+	| { readonly node: UiNode }
 	| number;
 
 /** The top of the fullscreen transcript window: a `main` node and a row of its entry (separator rows first). */
@@ -124,7 +125,9 @@ export interface TermSidebar {
 	images?(): readonly SidebarImage[];
 	/** Right sidebar only: take the entire screen, without a divider or minimum session width. */
 	readonly fullscreen?: boolean;
-	onMouse?(event: { row: number; col: number; kind: "click" | "up" | "down" }): void;
+	onMouse?(event: { row: number; col: number; kind: "click" | "up" | "down" | "move" | "release" | "leave" }): void;
+	/** Cancel a pending gesture on input outside the strip or loss of focus. */
+	onInterrupt?(): void;
 	/** Reserve the column facing the session (first on the right) for dragging. Publish the accepted width via the accessor. */
 	onResize?(width: number): void;
 }
@@ -596,6 +599,7 @@ export class TermBackend {
 	/** The fullscreen transcript window the last frame drew; undefined when none is on screen. */
 	#window: SessionWindow | undefined;
 	#fullscreenSidebar: { sidebar: TermSidebar; width: number } | undefined;
+	#sidebarHover: { slot: "rightSidebar" | "fullscreen"; sidebar: TermSidebar } | undefined;
 	#index: TranscriptIndex | undefined;
 	#pointer: TranscriptPointer | undefined;
 	/** Only one divider can own the pointer. A drag stays with that slot even across the other strip. */
@@ -686,6 +690,7 @@ export class TermBackend {
 	stop(): void {
 		if (!this.#running) return;
 		this.#running = false;
+		this.#setSidebarHover(undefined);
 		this.#leavePointerWindow();
 		this.#fullscreenSidebar = undefined;
 		this.#closeSearch();
@@ -752,6 +757,12 @@ export class TermBackend {
 	scroll(by: TranscriptScroll): boolean {
 		const view = this.#window;
 		if (!this.#running || !view) return false;
+		if (typeof by === "object") {
+			if (!untrack(() => this.#surface.main()).includes(by.node)) return false;
+			this.#anchor = { node: by.node, row: 0 };
+			this.requestRender();
+			return true;
+		}
 		const page = Math.max(1, view.rows - 1);
 		if (by === "previous-prompt" || by === "next-prompt") {
 			const main = untrack(() => this.#surface.main());
@@ -1198,6 +1209,7 @@ export class TermBackend {
 		const screen = this.#options.screen?.() ?? "inline";
 		const sessionVisible = !flush && fullscreenAt < 0 && screen === "fullscreen";
 		const right = sessionVisible ? this.#options.rightSidebar?.() : undefined;
+		const previousFullscreenSidebar = this.#fullscreenSidebar;
 		this.#fullscreenSidebar = undefined;
 		const modal =
 			sessionVisible &&
@@ -1220,6 +1232,7 @@ export class TermBackend {
 			this.#nextPin = this.#pin;
 			return { viewport: [], cursor: null, fullscreen: rows };
 		}
+		if (previousFullscreenSidebar) this.#setSidebarHover(undefined);
 		const sidebar = sessionVisible ? this.#fitSidebar(this.#options.sidebar?.(), columns) : undefined;
 		const remaining = columns - (sidebar?.width ?? 0);
 		const rightSidebar = right?.fullscreen ? undefined : this.#fitSidebar(right, remaining);
@@ -1737,6 +1750,8 @@ export class TermBackend {
 	}
 
 	#leavePointerWindow(): void {
+		this.#window?.sidebar?.onInterrupt?.();
+		this.#window?.rightSidebar?.onInterrupt?.();
 		this.#setDivider();
 		this.#receivedMotion = false;
 		this.#window = undefined;
@@ -1883,6 +1898,15 @@ export class TermBackend {
 			window.push(truncate(theme.fg("dim", `↓ ${below} ${below === 1 ? "line" : "lines"} below`), width, ""));
 		}
 		while (window.length < room) window.push("");
+		if (
+			this.#window &&
+			(this.#window.width !== width ||
+				this.#window.sidebar?.width !== sidebar?.width ||
+				this.#window.rightSidebar?.width !== rightSidebar?.width)
+		) {
+			this.#window.sidebar?.onInterrupt?.();
+			this.#window.rightSidebar?.onInterrupt?.();
+		}
 		this.#window = {
 			top: index < main.length ? { node: main[index]!, row: skip } : undefined,
 			rows: room,
@@ -1948,6 +1972,18 @@ export class TermBackend {
 
 	#routeInput(event: InputEvent, intercept: boolean): void {
 		if (!this.#running && this.#options.screen?.() === "fullscreen") return;
+		const view = this.#window;
+		if (view && (event.type === "key" || event.type === "paste" || (event.type === "focus" && !event.focused))) {
+			view.sidebar?.onInterrupt?.();
+			view.rightSidebar?.onInterrupt?.();
+		} else if (view && event.type === "mouse" && event.mouse.action === "press") {
+			const { button, col, mods } = event.mouse;
+			const click = button === "left" && !mods.length;
+			if (view.sidebar && (!click || col >= view.sidebar.width - Number(!!view.sidebar.onResize)))
+				view.sidebar.onInterrupt?.();
+			if (view.rightSidebar && (!click || col < view.end + Number(!!view.rightSidebar.onResize)))
+				view.rightSidebar.onInterrupt?.();
+		}
 		if (event.type === "focus") {
 			// A focus-in can arrive over a page or during a live screen-mode switch.
 			this.#pointerFocused = event.focused;
@@ -2066,6 +2102,18 @@ export class TermBackend {
 		return true;
 	}
 
+	#setSidebarHover(sidebar: TermSidebar | undefined, slot?: "rightSidebar" | "fullscreen"): void {
+		const previous = this.#sidebarHover;
+		if (!sidebar || !slot) {
+			if (!previous) return;
+			this.#sidebarHover = undefined;
+			previous.sidebar.onMouse?.({ row: -1, col: -1, kind: "leave" });
+			return;
+		}
+		this.#sidebarHover = { slot, sidebar };
+		if (previous?.slot !== slot) previous?.sidebar.onMouse?.({ row: -1, col: -1, kind: "leave" });
+	}
+
 	#onMouse(report: MouseEvent): void {
 		if (this.#surface.layer() !== this.#hitLayer) {
 			this.clearHover();
@@ -2080,11 +2128,17 @@ export class TermBackend {
 			this.#window?.wheel && (!this.#hitLayer?.length || this.#searchable()) ? this.#pointer : undefined;
 		const view = this.#window;
 		if (!pointer) this.#setDivider();
-		else if (this.#captureSidebar(report, viewportRow)) return;
+		else if (this.#captureSidebar(report, viewportRow)) {
+			this.#setSidebarHover(undefined);
+			return;
+		}
 		if (report.action === "move" && this.hasResizeDivider) this.#receivedMotion = true;
 		const mouse = view?.sidebar ? { ...report, col: report.col - view.sidebar.width } : report;
 		// A selection or thumb drag started in the session owns its release even over either strip.
-		if (pointer?.capture(mouse, viewportRow)) return;
+		if (pointer?.capture(mouse, viewportRow)) {
+			this.#setSidebarHover(undefined);
+			return;
+		}
 		const slot = mouse.col < 0 ? "sidebar" : view && report.col >= view.end ? "rightSidebar" : undefined;
 		const sidebar = this.#fullscreenSidebar?.sidebar ?? (slot && view?.[slot]);
 		const divider =
@@ -2095,10 +2149,31 @@ export class TermBackend {
 			this.#setDivider(this.#pointerFocused && pointer && divider ? slot : undefined, viewportRow);
 		if (sidebar) {
 			this.#hover.set(null);
-			if ((!pointer && !this.#fullscreenSidebar) || report.action !== "press") return;
+			const paneWidth = this.#fullscreenSidebar?.width ?? sidebar.width;
+			const col = this.#fullscreenSidebar
+				? report.col
+				: slot === "rightSidebar"
+					? report.col - view!.end
+					: report.col;
+			if ((!pointer && !this.#fullscreenSidebar) || col < 0 || col >= paneWidth) {
+				this.#setSidebarHover(undefined);
+				return;
+			}
+			const right = this.#fullscreenSidebar !== undefined || slot === "rightSidebar";
+			this.#setSidebarHover(
+				right ? sidebar : undefined,
+				right ? (this.#fullscreenSidebar ? "fullscreen" : "rightSidebar") : undefined,
+			);
+			if (right && (report.action === "move" || report.action === "drag")) {
+				sidebar.onMouse?.({ row: viewportRow, col, kind: "move" });
+				return;
+			}
+			if (right && report.action === "release") {
+				sidebar.onMouse?.({ row: viewportRow, col, kind: "release" });
+				return;
+			}
+			if (report.action !== "press") return;
 			const { button, mods } = report;
-			const col = slot === "rightSidebar" ? report.col - view!.end : report.col;
-			if (col < 0 || col >= (this.#fullscreenSidebar?.width ?? sidebar.width)) return;
 			if (button === "left" && !mods.length) {
 				if (divider) this.#divider!.dragWidth = sidebar.width;
 				else sidebar.onMouse?.({ row: viewportRow, col, kind: "click" });
@@ -2106,6 +2181,7 @@ export class TermBackend {
 				sidebar.onMouse?.({ row: viewportRow, col, kind: button === "wheel-up" ? "up" : "down" });
 			return;
 		}
+		this.#setSidebarHover(undefined);
 		const cover =
 			pointer &&
 			this.#pointerCovers.findLast(
@@ -2165,6 +2241,7 @@ export class TermBackend {
 
 	/** Forget the hit under the pointer (pointer tracking went off: no report would ever clear it). */
 	clearHover(): void {
+		this.#setSidebarHover(undefined);
 		if (this.#divider) {
 			this.#setDivider();
 			this.requestRender();

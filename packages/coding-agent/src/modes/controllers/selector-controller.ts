@@ -1615,12 +1615,33 @@ export class SelectorController {
 
 	/** The rewind selector (Esc Esc), its outline on the latest turn, or on entry `startAt` (a turn's Rewind to here…). */
 	async showUserMessageSelector(options?: RewindOpen): Promise<void> {
-		const entries = this.ctx.sessionManager.getBranch().filter(isTranscriptEntry);
+		const { session, sessionManager } = this.ctx;
+		const sessionId = sessionManager.getSessionId();
+		const startAt = options?.startAt;
+		const start = startAt === undefined ? undefined : sessionManager.getEntry(startAt);
+		if (
+			startAt !== undefined &&
+			(start?.type !== "message" ||
+				(start.message.role !== "user" && start.message.role !== "assistant" && start.message.role !== "toolResult"))
+		) {
+			return;
+		}
+		// A loading frame can yield to a branch switch or agent focus. Never let a stale
+		// startAt fall through to the latest turn, or act on a picker from another view.
+		const current = () =>
+			this.ctx.viewSession === session &&
+			this.ctx.session === session &&
+			this.ctx.sessionManager === sessionManager &&
+			sessionManager.getSessionId() === sessionId &&
+			!this.ctx.collabGuest &&
+			!this.ctx.collabHost &&
+			(!start || sessionManager.getBranchView().includes(start));
+		if (!current()) return;
+		const entries = sessionManager.getBranch().filter(isTranscriptEntry);
 		if (!hasRewindPoint(entries)) {
 			this.ctx.showStatus("No messages to branch from");
 			return;
 		}
-		const sessionManager = this.ctx.sessionManager;
 		const forest = sessionManager.getTree();
 		// Fork column heads count the branches under their turn: counted on the first head drawn.
 		let leavesUnder: Map<string, number> | undefined;
@@ -1629,6 +1650,7 @@ export class SelectorController {
 		const branchIndex = (): BranchIndex => (branches ??= indexBranches(forest));
 
 		return this.#openHistoryPicker(entries.length >= SLOW_TRANSCRIPT_PICKER_ENTRIES, () => {
+			if (!current()) return;
 			const done = () => {
 				overlay?.close();
 			};
@@ -1652,12 +1674,14 @@ export class SelectorController {
 							...(native
 								? { replica: (turns, clipped) => this.ctx.createTranscriptReplica(turns, clipped) }
 								: {}),
-							onSelect: (entryId, part) =>
+							onSelect: (entryId, part) => {
+								if (!current()) return done();
 								void this.#rewindTo(entryId, {
 									done,
 									reopen: () => void this.showUserMessageSelector({ startAt: entryId }),
 									part,
-								}),
+								});
+							},
 							onCancel: done,
 						}),
 						undefined,

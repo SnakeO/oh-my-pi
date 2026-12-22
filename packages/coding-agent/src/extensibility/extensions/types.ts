@@ -327,7 +327,9 @@ export interface ExtensionSidebar {
 	render(width: number, height: number): readonly string[];
 	/** Optional PNGs over the last render's rows. Always render fallback text for terminals without graphics. */
 	images?(): readonly SidebarImage[];
-	onMouse?(event: { row: number; col: number; kind: "click" | "up" | "down" }): void;
+	onMouse?(event: { row: number; col: number; kind: "click" | "up" | "down" | "move" | "release" | "leave" }): void;
+	/** Cancel a pending gesture on an outside press, keyboard input or focus loss. */
+	onInterrupt?(): void;
 	/** Reserve the divider for dragging. Set the same side again with the accepted width. */
 	onResize?(width: number): void;
 	dispose?(): void;
@@ -342,6 +344,13 @@ export interface ExtensionSidebarOptions {
 	width?: number;
 	/** Right side only: use the entire fullscreen terminal instead of a column, with no resize divider. */
 	fullscreen?: boolean;
+}
+
+/** User-role messages on the viewed session's active branch, oldest first. */
+export interface ExtensionUserMessages {
+	readonly sessionId: string;
+	readonly leafId: string | null;
+	readonly rows: readonly { id: string; label: string; canRewind: boolean }[];
 }
 
 /** An open `ExtensionUIContext.custom()` overlay. */
@@ -579,8 +588,17 @@ export interface ExtensionUIContext {
 	/** Replace one sidebar or remove it by key on that side. The left sidebar has priority on narrow screens. */
 	setSidebar?(key: string, factory: ExtensionSidebarFactory | undefined, options?: ExtensionSidebarOptions): void;
 
+	/** The viewed branch's prompts, including automated turns. Empty for collaboration guests. */
+	listUserMessages?(): ExtensionUserMessages;
+
+	/** Scroll to a prompt or open the rewind picker on it. False if the target or view is unavailable. */
+	navigateUserMessage?(sessionId: string, entryId: string, action: "jump" | "rewind"): Promise<boolean>;
+
 	/** View a local subagent in the current conversation, or return to main without an id. */
 	focusAgent?(id?: string): Promise<void>;
+
+	/** Close a subagent and its descendants: stop their runs, dispose sessions and remove them from the live agent list. */
+	closeAgent?(id: string): Promise<boolean>;
 
 	/** Set a custom footer (pi-tui nodes or rows), or undefined to restore the built-in footer. */
 	setFooter(factory: ExtensionUiFactory | undefined): void;

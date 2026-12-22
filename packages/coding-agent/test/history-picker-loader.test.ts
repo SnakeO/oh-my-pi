@@ -89,6 +89,20 @@ it("opens the picker over a dialog in the composer's place, whose frame never re
 	expect(h.mode.shell.overlays.open()).toBe(true);
 });
 
+it("never falls back to the newest turn when the requested prompt leaves the branch during loading", async () => {
+	await start(LONG);
+	const manager = h.session.sessionManager;
+	const target = manager.getBranch().findLast(entry => entry.type === "message" && entry.message.role === "user")!;
+	h.mode.composer.setText("unfinished");
+	const opening = h.mode.showUserMessageSelector({ startAt: target.id });
+	manager.resetLeaf();
+	const next = manager.appendMessage({ role: "user", content: "other branch", timestamp: 1 });
+	await opening;
+	expect(h.mode.shell.overlays.open()).toBe(false);
+	expect(h.mode.composer.text()).toBe("unfinished");
+	expect(manager.getLeafId()).toBe(next);
+});
+
 it("opens one picker for repeated requests while the first waits for its loading frame", async () => {
 	await start(LONG);
 	// Esc Esc twice in one terminal read: the composer still holds the keys until the picker opens.

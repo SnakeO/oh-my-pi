@@ -39,6 +39,7 @@ import {
 	settleWithJobFrame,
 	toolRenderName,
 } from "../../session/transcript/tool-execution";
+import { userMessageLabel } from "../../session/transcript/transcript-entry";
 import {
 	assistantHasVisibleContent,
 	assistantUsageIsBilled,
@@ -56,6 +57,7 @@ import { SpokenTurnBlock } from "../../ui/transcript/messages/frame";
 import { NoticeLine, StatusBlock, StatusNotice, StrippedToolCalls } from "../../ui/transcript/messages/notices";
 import { ToolActivity } from "../../ui/transcript/messages/panel";
 import { SharedContextBlock } from "../../ui/transcript/messages/summaries";
+import { UserMessage } from "../../ui/transcript/messages/user-message";
 import { normalizeBlobExtension } from "../../utils/image-format";
 import { imageAttachmentSource } from "../../utils/image-source";
 import { previewLine, TRUNCATE_LENGTHS } from "../../utils/render-utils";
@@ -150,6 +152,13 @@ function assistantMessages(context: SessionContext, from = 0): AssistantMessage[
 		if (message.role === "assistant") replies.push(message);
 	}
 	return replies;
+}
+
+/** A full context emits every branch user message in order, but may clone the messages. */
+function* branchPrompts(branch: readonly SessionEntry[]) {
+	for (const entry of branch) {
+		if (entry.type === "message" && entry.message.role === "user") yield entry;
+	}
 }
 
 function waitForImmediate(): Promise<void> {
@@ -359,6 +368,8 @@ export class UiHelpers {
 	#textRendererSetChangedDuringReplay = false;
 	/** The session whose transcript the last commit showed. */
 	#shown: AgentViewSession | undefined;
+	/** An explicitly expanded view is not a prefix of the normal display projection. */
+	#shownExpanded = false;
 	/** Main's view as {@link parkView} took it, for the next focus commit to park. */
 	#parking: ParkedView | undefined;
 	/** Main's view, parked in the transcript while the view shows another session. */
@@ -616,9 +627,10 @@ export class UiHelpers {
 		// a rewind left off the branch stays hidden.
 		const { viewSession } = ctx;
 		const obfuscator = isLocalAgentSession(viewSession) ? viewSession.obfuscator : undefined;
+		const prompts = options.expandedBranch && branchPrompts(options.expandedBranch);
 		const stepSummaries = cfgDisplayStepSummaries.get(ctx.settings)
 			? stepSummariesFromUsage(
-					viewSession.sessionManager.getBranch(),
+					options.expandedBranch ?? viewSession.sessionManager.getBranch(),
 					entries,
 					text => obfuscator?.deobfuscate(text) ?? text,
 				)
@@ -737,6 +749,7 @@ export class UiHelpers {
 			// is reached no matter how the prior message exited.
 			if (i > from) yield;
 			const message = messages[i]!;
+			const prompt = message.role === "user" ? prompts?.next().value : undefined;
 			if (isLiveTranscriptMessage(message)) {
 				// Voice rows are interleaved display only: neither role starts or ends
 				// a coding turn, closes a tool group, or participates in usage.
@@ -1013,9 +1026,18 @@ export class UiHelpers {
 				if (turnUsage.observe(message)) runStartUnseen = false;
 				if (!waitingPoll || !joinNotify(waitingPoll, message, transcript)) {
 					if ((message.role === "custom" && message.display) || message.role === "hookMessage") closeWaitingPoll();
-					if (irc && (message.role === "custom" || message.role === "hookMessage"))
+					if (prompt) {
+						// A faceless turn still needs its own destination, without editable prompt controls.
+						const block =
+							ctx.presentMessage(message) ??
+							ctx.present(() => jsx(UserMessage, { model: { richText: [userMessageLabel(prompt)] } }), {
+								prompt: true,
+							});
+						ctx.transcriptBlocks.set(message, block);
+						if (prompt.message !== message) ctx.transcriptBlocks.set(prompt.message, block);
+					} else if (irc && (message.role === "custom" || message.role === "hookMessage")) {
 						irc.render(message, () => this.addMessageToChat(message, undefined, ctx));
-					else this.addMessageToChat(message, undefined, ctx);
+					} else this.addMessageToChat(message, undefined, ctx);
 				}
 			}
 		}
@@ -1151,7 +1173,7 @@ export class UiHelpers {
 	/** Whether the shown transcript may be edited in place of a replay. */
 	#editableInPlace(): boolean {
 		const ctx = this.ctx;
-		if (!ctx.initialChatRendered || ctx.focusedAgentId || ctx.viewSession.isStreaming) return false;
+		if (this.#shownExpanded || !ctx.initialChatRendered || ctx.focusedAgentId || ctx.viewSession.isStreaming) return false;
 		// In-flight blocks route future events; a rewind with any of them live takes the full replay.
 		return ctx.pendingTools.size === 0;
 	}
@@ -1197,7 +1219,7 @@ export class UiHelpers {
 		const irc = ctx.eventController.parkIrcExpiry();
 		const view: ParkedView = { session, key, irc };
 		this.#parking = view;
-		if (options?.optimistic || irc || !ctx.initialChatRendered || this.#replaysInFlight > 0) return;
+		if (this.#shownExpanded || options?.optimistic || irc || !ctx.initialChatRendered || this.#replaysInFlight > 0) return;
 		const anchors = ctx.eventController.parkAnchors();
 		if (!anchors) return;
 		const pendingTools = new Map(ctx.pendingTools);
@@ -1248,6 +1270,7 @@ export class UiHelpers {
 		ctx.statusLine.refresh();
 		ctx.updateEditorBorderColor();
 		this.#shown = ctx.viewSession;
+		this.#shownExpanded = false;
 		this.#lastStatus = undefined;
 	}
 
@@ -1371,14 +1394,17 @@ export class UiHelpers {
 		const transcript = ctx.shell.transcript;
 		const session = ctx.viewSession;
 		const superseded = () => generation !== this.#replayGeneration || ctx.viewSession !== session;
-		// Collapsed replay keeps in-flight calls so pending tools remain routable during mid-turn rebuilds.
-		const buildContext = (): SessionContext =>
-			ctx.viewSession.buildTranscriptSessionContext({
-				collapseCompactedHistory: cfgDisplayCollapseCompacted.get(settings),
+		const renderOptions: RenderSessionContextOptions = { updateFooter: true };
+		const buildContext = (): SessionContext => {
+			// Take both snapshots together, before link resolution or a render chunk can yield.
+			if (options.expandHistory) renderOptions.expandedBranch = session.sessionManager.getBranch();
+			return session.buildTranscriptSessionContext({
+				collapseCompactedHistory: options.expandHistory ? false : cfgDisplayCollapseCompacted.get(settings),
 				includeLiveTranscript: true,
-				keepInFlightToolCalls: ctx.viewSession.isStreaming,
+				keepInFlightToolCalls: session.isStreaming,
 			});
-		const parked = options.focus && this.#parked?.session === session ? this.#parked : undefined;
+		};
+		const parked = options.focus && !options.expandHistory && this.#parked?.session === session ? this.#parked : undefined;
 		let context = buildContext();
 
 		// Build off-screen: incremental construction still yields to terminal input, while the
@@ -1387,7 +1413,6 @@ export class UiHelpers {
 		const previousPendingTools = ctx.pendingTools;
 		const previousLastAssistantUsage = ctx.lastAssistantUsage;
 		const previousServedModelTracker = ctx.servedModelTracker;
-		const renderOptions = { updateFooter: true };
 		let committed = false;
 		let replayAttempts = 0;
 		let resumed = false;
@@ -1490,14 +1515,15 @@ export class UiHelpers {
 			// the direct renderer-change rebuild does.
 			const staleRendererRows = this.#textRendererSetChangedDuringReplay && this.#chatRenderedBeforeReplay;
 			this.#textRendererSetChangedDuringReplay = false;
-			// A focus change away from the view `parkView` took parks its blocks; any other replay
-			// but a focus change between other sessions drops the parked view.
+			// Switching workers or expanding one worker's history leaves main's parked view alone.
 			const parking = options.focus && this.#parking?.session !== ctx.viewSession ? this.#parking : undefined;
 			this.#parking = undefined;
 			batch(() => {
 				// Don't uncover a stale inline document until its replacement is ready to paint.
 				if (transcript.repairing) this.#parked = undefined;
-				else if (!parking && (!options.focus || this.#parked?.session === session)) this.discardParkedView();
+				else if (!parking && (this.#parked?.session === session || (!options.focus && !options.expandHistory))) {
+					this.discardParkedView();
+				}
 				transcript.commit({
 					preserve: options.preserveExistingChat === true,
 					parkExcept: parking && (parking.cursor?.anchors.transientBlocks ?? NO_BLOCKS),
@@ -1508,6 +1534,7 @@ export class UiHelpers {
 			});
 			if (parking) this.#parked = parking;
 			this.#shown = ctx.viewSession;
+			this.#shownExpanded = options.expandHistory === true;
 			this.#lastStatus = undefined;
 			committed = true;
 			options.onCommit?.(context);

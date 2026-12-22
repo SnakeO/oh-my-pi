@@ -1,7 +1,7 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { createCustomMessage } from "@oh-my-pi/pi-agent-core/compaction/messages";
 import type { ImageContent, MessageAttribution, UserContentBlock } from "@oh-my-pi/pi-ai";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
 import {
 	type CustomMessage,
 	type CustomMessageContent,
@@ -142,6 +142,16 @@ export function userTurnLabel(entry: TranscriptEntryLike): string | undefined {
 			? textContent(entry.message.content, " ")
 			: userTurnDraft(entry);
 	return draft?.replace(/\s+/g, " ").trim();
+}
+
+/** A safe, nonempty label shared by the message list and prompts without a transcript face. */
+export function userMessageLabel(entry: SessionMessageEntryLike): string {
+	const label = sanitizeText(userTurnLabel(entry) ?? "").trim();
+	if (label) return label;
+	const { message } = entry;
+	return message.role === "user" && typeof message.content !== "string" && message.content.some(b => b.type === "image")
+		? "[Image]"
+		: "[Empty message]";
 }
 
 /** Editable user request text, preserving skill invocation syntax. */

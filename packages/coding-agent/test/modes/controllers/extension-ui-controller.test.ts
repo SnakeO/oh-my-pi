@@ -3,9 +3,9 @@ import { Agent } from "@oh-my-pi/pi-agent-core";
 import { type KeyEvent, UiNode } from "@oh-my-pi/pi-tui";
 import { bubbleEvent } from "@oh-my-pi/pi-tui/dispatch";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
-import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
+import { type MemoryTerminal, memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { setTerminalHeadless } from "@oh-my-pi/pi-utils";
+import { setTerminalHeadless, TempDir } from "@oh-my-pi/pi-utils";
 import { isSettingsInitialized, Settings } from "../../../src/config/settings";
 import type {
 	ExtensionAskDialogQuestion,
@@ -18,7 +18,10 @@ import type {
 import type { ExtensionRows } from "../../../src/extensibility/extensions/render-types";
 import { ExtensionUiController } from "../../../src/modes/controllers/extension-ui-controller";
 import { InputController } from "../../../src/modes/controllers/input-controller";
-import type { InteractiveModeContext } from "../../../src/modes/types";
+import { SelectorController } from "../../../src/modes/controllers/selector-controller";
+import type { InteractiveModeContext, RenderInitialMessagesOptions } from "../../../src/modes/types";
+import { AgentRegistry, MAIN_AGENT_ID } from "../../../src/registry/agent-registry";
+import { registerPersistedSubagents } from "../../../src/registry/persisted-agents";
 import type { SessionUiTeardown } from "../../../src/session/agent-session";
 import { initTheme } from "../../../src/ui/theme/service";
 import * as externalEditor from "../../../src/utils/external-editor";
@@ -29,6 +32,7 @@ import {
 	setRunStatus,
 } from "../../../src/utils/run-status";
 import * as titleGenerator from "../../../src/utils/title-generator";
+import { createAssistantMessage } from "../../helpers/agent-session-setup";
 import { attachTerminal, createInteractiveModeContext } from "../../helpers/interactive-mode-context";
 
 beforeAll(() => initTheme());
@@ -330,16 +334,18 @@ describe("ExtensionUiController image paste into prompts", () => {
 describe("extension sidebar", () => {
 	const picture = { row: 0, col: 1, width: 1, height: 1, png: PNG, pixelWidth: 1, pixelHeight: 1 };
 
-	it("routes only current clicks and retires each view exactly once", async () => {
+	it("routes clicks and interrupts only to the current view and retires it exactly once", async () => {
 		const h = makeHarness();
 		const ui = await h.init();
 		const clicks: number[] = [];
+		const interrupt = vi.fn();
 		const retired: string[] = [];
 		ui.setSidebar!(
 			"first",
 			() => ({
 				render: (width, height) => [`${width}x${height}`],
 				onMouse: ({ row }) => clicks.push(row),
+				onInterrupt: interrupt,
 				dispose: () => retired.push("first"),
 			}),
 			{ width: 24 },
@@ -347,9 +353,12 @@ describe("extension sidebar", () => {
 		const first = h.ctx.shell.sidebar()!;
 		expect(first.render(first.width, 9)).toEqual(["24x9"]);
 		first.onMouse?.({ kind: "click", row: 3, col: 0 });
+		first.onInterrupt?.();
 		ui.setSidebar!("second", () => ({ render: () => ["next"], dispose: () => retired.push("second") }));
 		ui.setSidebar!("first", undefined);
 		first.onMouse?.({ kind: "click", row: 4, col: 0 });
+		first.onInterrupt?.();
+		expect(interrupt).toHaveBeenCalledTimes(1);
 		expect(clicks).toEqual([3]);
 		expect(h.ctx.shell.sidebar()?.render(32, 9)).toEqual(["next"]);
 		h.controller.clearHookWidgets();
@@ -556,6 +565,337 @@ describe("extension sidebar", () => {
 		await flushMicrotasks();
 		expect(h.ctx.shell.sidebar()?.render(32, 9)).toEqual(["replacement"]);
 		expect(ui.getEditorText()).toBe("unfinished");
+	});
+});
+
+describe("extension agent close", () => {
+	it("does not kill a replacement registered during abort or report a child kill as root success", async () => {
+		const ui = await makeHarness().init();
+		const registry = AgentRegistry.global();
+		const id = `Replace-${crypto.randomUUID()}`;
+		const input = { id, displayName: "task", kind: "sub" as const, session: null, status: "parked" as const };
+		const root = registry.register({
+			...input,
+			status: "running",
+			session: {
+				async abort() {
+					registry.unregister(id);
+					registry.register(input);
+				},
+			} as never,
+		});
+		const child = registry.register({ ...input, id: `${id}-child`, parentId: id });
+		try {
+			expect(await ui.closeAgent!(id)).toBe(false);
+			expect(child.status).toBe("aborted");
+			expect(registry.get(id)).not.toBe(root);
+			expect(registry.get(id)?.status).toBe("parked");
+		} finally {
+			registry.unregister(child.id);
+			registry.unregister(id);
+		}
+	});
+
+	it("closes a subagent subtree, aborting running sessions and leaving main, advisors and siblings", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		const registry = AgentRegistry.global();
+		const rootId = `Close-${crypto.randomUUID()}`;
+		using dir = TempDir.createSync("omp-close-agent-");
+		const main = `${dir.path()}/main.jsonl`;
+		const transcript = `${dir.path()}/main/${rootId}.jsonl`;
+		await Bun.write(main, "");
+		await Bun.write(transcript, "{}\n");
+		const childId = `${rootId}-child`;
+		const grandId = `${rootId}-grand`;
+		const otherId = `${rootId}-other`;
+		const aborted: string[] = [];
+		const disposed: string[] = [];
+		const fakeSession = (id: string) => ({
+			abort: vi.fn(async () => {
+				aborted.push(id);
+			}),
+			dispose: vi.fn(async () => {
+				disposed.push(id);
+			}),
+		});
+		const root = registry.register({
+			id: rootId,
+			displayName: "task",
+			kind: "sub",
+			parentId: MAIN_AGENT_ID,
+			session: fakeSession(rootId) as never,
+			status: "running",
+			sessionFile: transcript,
+		});
+		const child = registry.register({
+			id: childId,
+			displayName: "task",
+			kind: "sub",
+			parentId: rootId,
+			session: fakeSession(childId) as never,
+			status: "idle",
+			sessionFile: `${dir.path()}/child.jsonl`,
+		});
+		const grand = registry.register({
+			id: grandId,
+			displayName: "task",
+			kind: "sub",
+			parentId: childId,
+			session: fakeSession(grandId) as never,
+			status: "running",
+			sessionFile: `${dir.path()}/grand.jsonl`,
+		});
+		const other = registry.register({
+			id: otherId,
+			displayName: "task",
+			kind: "sub",
+			parentId: MAIN_AGENT_ID,
+			session: fakeSession(otherId) as never,
+			status: "running",
+			sessionFile: `${dir.path()}/other.jsonl`,
+		});
+		try {
+			expect(await ui.closeAgent!(MAIN_AGENT_ID)).toBe(false);
+			expect(await ui.closeAgent!("missing-close-agent")).toBe(false);
+			expect(await ui.closeAgent!(root.id)).toBe(true);
+			for (const ref of [root, child, grand]) {
+				expect(registry.get(ref.id)).toBe(ref);
+				expect(ref).toMatchObject({ status: "aborted", session: null });
+				expect(await Bun.file(`${ref.sessionFile}.tombstone`).exists()).toBe(true);
+			}
+			expect(await Bun.file(transcript).text()).toBe("{}\n");
+			const restored = new AgentRegistry();
+			await registerPersistedSubagents(restored, main);
+			expect(restored.get(root.id)?.status).toBe("aborted");
+			expect(await Bun.file(`${other.sessionFile}.tombstone`).exists()).toBe(false);
+			expect(registry.get(other.id)).toBe(other);
+			expect(aborted).toContain(root.id);
+			expect(aborted).toContain(grand.id);
+			expect(aborted).not.toContain(child.id);
+			expect(aborted).not.toContain(other.id);
+			expect(disposed.sort()).toEqual([child.id, grand.id, root.id].sort());
+			expect(await ui.closeAgent!(root.id)).toBe(false);
+		} finally {
+			for (const id of [root.id, child.id, grand.id, other.id]) if (registry.get(id)) registry.unregister(id);
+		}
+	});
+});
+
+describe("extension user messages", () => {
+	it("caches only the viewed branch's user rows, including automated, image and empty prompts", async () => {
+		const { ctx, init } = makeHarness();
+		const ui = await init();
+		const manager = ctx.sessionManager;
+		const first = manager.appendMessage({ role: "user", content: "  hello\n there ", timestamp: 1 });
+		manager.appendCustomMessageEntry("skill", "not a prompt", true, undefined, "user");
+		manager.appendMessage(createAssistantMessage("not a prompt"));
+		const auto = manager.appendMessage({
+			role: "user",
+			content: [
+				{ type: "text", text: "scheduled" },
+				{ type: "text", text: "turn" },
+			],
+			attribution: "agent",
+			synthetic: true,
+			timestamp: 1,
+		});
+		const image = manager.appendMessage({
+			role: "user",
+			content: [{ type: "image", data: PNG.toString("base64"), mimeType: "image/png" }],
+			timestamp: 1,
+		});
+		const empty = manager.appendMessage({ role: "user", content: " \t ", timestamp: 1 });
+		const branch = spyOn(manager, "getBranch");
+		const snapshot = ui.listUserMessages!();
+		expect(snapshot).toEqual({
+			sessionId: manager.getSessionId(),
+			leafId: empty,
+			rows: [
+				{ id: first, label: "hello there", canRewind: true },
+				{ id: auto, label: "scheduled turn", canRewind: true },
+				{ id: image, label: "[Image]", canRewind: true },
+				{ id: empty, label: "[Empty message]", canRewind: true },
+			],
+		});
+		expect(ui.listUserMessages!()).toBe(snapshot);
+		expect(branch).toHaveBeenCalledTimes(1);
+		manager.branch(first);
+		expect(ui.listUserMessages!().rows).toEqual([snapshot.rows[0]!]);
+
+		// Same manager and leaf, different view handle: it cannot use the main view's cached permission.
+		const child = createInteractiveModeContext({ sessionManager: manager }).session;
+		Object.defineProperty(ctx, "viewSession", { value: child });
+		expect(ui.listUserMessages!().rows).toEqual([{ id: first, label: "hello there", canRewind: false }]);
+		Object.defineProperty(ctx, "collabGuest", { value: {} });
+		expect(ui.listUserMessages!().rows).toEqual([]);
+	});
+
+	it("does not expand history when the terminal has no scrolling window", async () => {
+		const { ctx, init } = makeHarness();
+		const ui = await init();
+		const id = ctx.sessionManager.appendMessage({ role: "user", content: "old", timestamp: 1 });
+		expect(await ui.navigateUserMessage!(ctx.sessionManager.getSessionId(), id, "jump")).toBe(false);
+		expect(ctx.renderInitialMessages).not.toHaveBeenCalled();
+	});
+});
+
+describe("extension user message navigation", () => {
+	let ctx: InteractiveModeContext;
+	let ui: ExtensionUIContext;
+	let sessionId: string;
+	let term: MemoryTerminal;
+
+	beforeEach(async () => {
+		ctx = createInteractiveModeContext({
+			settings: Settings.isolated({ "tui.screen": "fullscreen" }),
+			setToolUIContext: vi.fn(),
+		});
+		const controller = new ExtensionUiController(ctx);
+		await controller.initHooksAndCustomTools();
+		ui = controller.getToolUIContext()!;
+		const selector = new SelectorController(ctx);
+		ctx.showUserMessageSelector = vi.fn(selector.showUserMessageSelector.bind(selector));
+		sessionId = ctx.sessionManager.getSessionId();
+		term = memoryTerminal({ columns: 100, rows: 30 });
+		await ctx.shell.start({ theme: currentTheme, native: false, driver: term.options, screen: () => "fullscreen" });
+		await ctx.shell.nextFrame();
+	});
+
+	afterEach(async () => {
+		ctx.shell.overlays.closeAll();
+		await ctx.shell.stop();
+		ctx.shell.surface.dispose();
+	});
+
+	it("jumps by entry identity and refuses stale, non-user and off-branch targets", async () => {
+		const first = { role: "user" as const, content: "same", timestamp: 1 };
+		const second = { ...first };
+		const manager = ctx.sessionManager;
+		const a = manager.appendMessage(first);
+		const b = manager.appendMessage(second);
+		const reply = manager.appendMessage(createAssistantMessage("answer"));
+		const one = ctx.present(() => new UiNode("text", { text: "one" }));
+		const two = ctx.present(() => new UiNode("text", { text: "two" }));
+		ctx.transcriptBlocks.set(first, one);
+		ctx.transcriptBlocks.set(second, two);
+		const scroll = spyOn(ctx.shell, "scrollTranscript");
+		const navigate = ui.navigateUserMessage!;
+		ui.listUserMessages!();
+		expect(await navigate(sessionId, b, "jump")).toBe(true);
+		expect(scroll.mock.calls[0]![0]).toEqual({ node: two.node });
+		expect(await navigate("another session", b, "jump")).toBe(false);
+		expect(await navigate(sessionId, reply, "rewind")).toBe(false);
+		manager.branch(a);
+		expect(await navigate(sessionId, b, "jump")).toBe(false);
+		expect(await navigate(sessionId, b, "rewind")).toBe(false);
+		expect(scroll).toHaveBeenCalledTimes(1);
+		expect(ctx.renderInitialMessages).not.toHaveBeenCalled();
+		expect(ctx.showUserMessageSelector).not.toHaveBeenCalled();
+	});
+
+	it("retries a detached node only against the committed replay", async () => {
+		const prompt = { role: "user" as const, content: "before compaction", timestamp: 1 };
+		const id = ctx.sessionManager.appendMessage(prompt);
+		const stale = ctx.present(() => new UiNode("text", { text: "detached" }));
+		ctx.transcriptBlocks.set(prompt, stale);
+		ctx.shell.transcript.remove(stale);
+		const scroll = spyOn(ctx.shell, "scrollTranscript");
+		ctx.renderInitialMessages = vi.fn(async (options?: RenderInitialMessagesOptions) => {
+			ctx.transcriptBlocks.set(
+				prompt,
+				ctx.present(() => new UiNode("text", { text: "restored" })),
+			);
+			options?.onCommit?.(ctx.sessionManager.buildSessionContext());
+		});
+		expect(await ui.navigateUserMessage!(sessionId, id, "jump")).toBe(true);
+		expect(ctx.renderInitialMessages).toHaveBeenCalledTimes(1);
+		expect(ctx.renderInitialMessages).toHaveBeenCalledWith({
+			clearTerminalHistory: true,
+			expandHistory: true,
+			onCommit: expect.any(Function),
+		});
+		expect(scroll.mock.calls[1]![0]).toEqual({ node: ctx.transcriptBlocks.get(prompt)!.node });
+	});
+
+	it("rejects a superseded replay and rechecks branch membership after a commit", async () => {
+		const prompt = { role: "user" as const, content: "old", timestamp: 1 };
+		const id = ctx.sessionManager.appendMessage(prompt);
+		const scroll = spyOn(ctx.shell, "scrollTranscript");
+		ctx.renderInitialMessages = async () => {
+			ctx.transcriptBlocks.set(
+				prompt,
+				ctx.present(() => new UiNode("text", { text: "another replay" })),
+			);
+		};
+		expect(await ui.navigateUserMessage!(sessionId, id, "jump")).toBe(false);
+		ctx.transcriptBlocks.delete(prompt);
+		ctx.renderInitialMessages = async options => {
+			ctx.transcriptBlocks.set(
+				prompt,
+				ctx.present(() => new UiNode("text", { text: "restored" })),
+			);
+			options?.onCommit?.(ctx.sessionManager.buildSessionContext());
+			ctx.sessionManager.resetLeaf();
+		};
+		expect(await ui.navigateUserMessage!(sessionId, id, "jump")).toBe(false);
+		expect(scroll).not.toHaveBeenCalled();
+	});
+
+	it("never lets a delayed jump override a newer one", async () => {
+		const first = { role: "user" as const, content: "old", timestamp: 1 };
+		const second = { ...first, content: "new" };
+		const a = ctx.sessionManager.appendMessage(first);
+		const b = ctx.sessionManager.appendMessage(second);
+		const release = Promise.withResolvers<void>();
+		ctx.renderInitialMessages = async options => {
+			await release.promise;
+			ctx.transcriptBlocks.set(
+				first,
+				ctx.present(() => new UiNode("text", { text: "old" })),
+			);
+			options?.onCommit?.(ctx.sessionManager.buildSessionContext());
+		};
+		const scroll = spyOn(ctx.shell, "scrollTranscript");
+		const delayed = ui.navigateUserMessage!(sessionId, a, "jump");
+		ctx.transcriptBlocks.set(
+			second,
+			ctx.present(() => new UiNode("text", { text: "new" })),
+		);
+		expect(await ui.navigateUserMessage!(sessionId, b, "jump")).toBe(true);
+		release.resolve();
+		expect(await delayed).toBe(false);
+		expect(scroll).toHaveBeenCalledTimes(1);
+	});
+
+	it("opens one picker at the exact duplicate and leaves the branch and draft intact on cancel", async () => {
+		const first = ctx.sessionManager.appendMessage({ role: "user", content: "same", timestamp: 1 });
+		const second = ctx.sessionManager.appendMessage({ role: "user", content: "same", timestamp: 1 });
+		ui.setEditorText("unfinished");
+		expect(await ui.navigateUserMessage!(sessionId, first, "rewind")).toBe(true);
+		expect(await ui.navigateUserMessage!(sessionId, second, "rewind")).toBe(false);
+		expect(ctx.showUserMessageSelector).toHaveBeenCalledTimes(1);
+		expect(ctx.showUserMessageSelector).toHaveBeenCalledWith({ startAt: first });
+		await ctx.shell.nextFrame();
+		expect(term.output.join("")).toContain("1/2");
+		ctx.shell.input({ type: "key", key: { id: "escape", kind: "press", raw: "\x1b" } });
+		expect(ctx.shell.overlays.open()).toBe(false);
+		expect(ctx.sessionManager.getLeafId()).toBe(second);
+		expect(ui.getEditorText()).toBe("unfinished");
+	});
+
+	it("refuses child rewind and closes a main picker without committing after focus changes", async () => {
+		const main = ctx.sessionManager.appendMessage({ role: "user", content: "main", timestamp: 1 });
+		expect(await ui.navigateUserMessage!(sessionId, main, "rewind")).toBe(true);
+		const child = createInteractiveModeContext().session;
+		const target = child.sessionManager.appendMessage({ role: "user", content: "child", timestamp: 1 });
+		Object.defineProperty(ctx, "viewSession", { value: child });
+		ctx.shell.input({ type: "key", key: { id: "enter", kind: "press", raw: "\r" } });
+		expect(ctx.shell.overlays.open()).toBe(false);
+		expect(ctx.showError).not.toHaveBeenCalled();
+		expect(ctx.sessionManager.getLeafId()).toBe(main);
+		expect(await ui.navigateUserMessage!(child.sessionManager.getSessionId(), target, "rewind")).toBe(false);
+		expect(ctx.showUserMessageSelector).toHaveBeenCalledTimes(1);
 	});
 });
 

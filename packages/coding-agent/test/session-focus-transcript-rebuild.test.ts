@@ -218,6 +218,14 @@ function makeSession(
 			getCwd: () => process.cwd(),
 			getEntries: () => messages,
 			getEntriesView: () => messages,
+			getBranch: () =>
+				messages.map((message, i) => ({
+					type: "message",
+					id: String(i),
+					parentId: i === 0 ? null : String(i - 1),
+					timestamp: "2026-01-01T00:00:00Z",
+					message,
+				})),
 			getLeafId: () => null,
 			getSessionId: () => "fixture",
 			bodyRevision: 0,
@@ -389,6 +397,56 @@ describe("focus blackout and task progress across a focus rebuild", () => {
 		Object.assign(main.session, { model: plan });
 		await main.emit({ type: "model_changed" });
 		expect(count(ctx, "MAIN_PLAN")).toBe(2);
+	});
+
+	it("indexes cloned worker prompts by branch order, including a faceless turn between identical prompts", async () => {
+		const first = user("SAME", 1);
+		const hidden: AgentMessage = { role: "user", content: "AUTO\nTURN", synthetic: true, richText: [], timestamp: 1 };
+		const last = user("SAME", 1);
+		const messages = [first, note("NOTE", 1), hidden, last];
+		const worker = makeSession(messages, false);
+		const build = worker.session.buildTranscriptSessionContext;
+		worker.session.buildTranscriptSessionContext = options => structuredClone(build(options));
+		const { ctx, focus } = createFixture(makeSession([user("MAIN", 1)], false), worker);
+		await ctx.renderInitialMessages();
+		await focus.focusAgent("Worker");
+		expect(rendered(ctx)).not.toContain("AUTO TURN");
+
+		const replay: AgentMessage[] = [];
+		await ctx.renderInitialMessages({
+			expandHistory: true,
+			clearTerminalHistory: true,
+			onCommit: context => replay.push(...context.messages),
+		});
+		const blocks = ctx.shell.transcript.blocks();
+		const positions = [first, hidden, last].map(message => blocks.indexOf(ctx.transcriptBlocks.get(message)!));
+		expect(positions[0]).toBeGreaterThanOrEqual(0);
+		expect(positions[1]).toBeGreaterThan(positions[0]!);
+		expect(positions[2]).toBeGreaterThan(positions[1]!);
+		expect(ctx.transcriptBlocks.get(replay[2]!)).toBe(ctx.transcriptBlocks.get(hidden));
+		expect(replay).toEqual(messages);
+		expect(count(ctx, "AUTO TURN")).toBe(1);
+		expect(count(ctx, "SAME")).toBe(2);
+		expect(rendered(ctx)).not.toContain("MAIN");
+	});
+
+	it("never restores a parked prefix in place of an expanded replay, or vice versa", async () => {
+		const empty: AgentMessage = { role: "user", content: "", richText: [], timestamp: 1 };
+		const { ctx, focus } = createFixture(makeSession([user("KEPT", 1), empty], false));
+		await ctx.renderInitialMessages();
+		await focus.focusAgent("Worker");
+		const render = ctx.renderInitialMessages;
+		ctx.renderInitialMessages = options => render({ ...options, expandHistory: true });
+		await focus.unfocus();
+		ctx.renderInitialMessages = render;
+		expect(count(ctx, "[Empty message]")).toBe(1);
+		expect(ctx.transcriptBlocks.has(empty)).toBe(true);
+
+		await focus.focusAgent("Worker");
+		await focus.unfocus();
+		expect(rendered(ctx)).toContain("KEPT");
+		expect(rendered(ctx)).not.toContain("[Empty message]");
+		expect(ctx.transcriptBlocks.has(empty)).toBe(false);
 	});
 
 	it("keeps main's mounted history on append but drops it if a parked prompt was replaced", async () => {
@@ -563,6 +621,27 @@ describe("live Cursor focus recovery without another delta", () => {
 		for (const [i, old] of stable.entries()) expect(restored[i]).toBe(old);
 		expect(count(ctx, "NEW_RESULT")).toBe(1);
 		expect(rendered(ctx)).not.toContain("WORKER_PROMPT");
+	});
+
+	it("does not commit a superseded history expansion after a link check yields", async () => {
+		const hidden: AgentMessage = { role: "user", content: "SCHEDULED", richText: [], timestamp: 1 };
+		const { ctx } = createFixture(makeSession([hidden, reply("[guide](guide.md)", 2)], false));
+		const links = holdLinks(ctx);
+		let committed = false;
+		const jump = ctx.renderInitialMessages({
+			expandHistory: true,
+			onCommit: () => {
+				committed = true;
+			},
+		});
+		await links.started;
+		const normal = ctx.renderInitialMessages();
+		links.release();
+		await Promise.all([jump, normal]);
+		expect(committed).toBe(false);
+		expect(rendered(ctx)).toContain("guide");
+		expect(rendered(ctx)).not.toContain("SCHEDULED");
+		expect(ctx.transcriptBlocks.has(hidden)).toBe(false);
 	});
 
 	it("reconciles an unpersisted optimistic prompt and pending retry without dropping the surrounding history", async () => {

@@ -22,6 +22,70 @@ function mouse(
 	term.mouse({ row, col, button, action, mods });
 }
 
+it("anchors a duplicate prompt by node across resize and rejects detached targets", () => {
+	const screen = signal<ScreenMode>("fullscreen");
+	term = createTestTerminal(
+		() => ({
+			main: [
+				<rows lines={["same", "earlier"]} />,
+				<rows lines={["same", "later"]} />,
+				<rows lines={Array.from({ length: 12 }, (_, i) => `tail${i}`)} />,
+			],
+			dock: <rows lines={["draft"]} />,
+		}),
+		{ columns: 96, rows: 6, screen, sidebar: () => ({ width: 20, render: () => ["Messages"] }) },
+	);
+	const [first, second] = term.surface.main();
+	expect(term.backend.scroll({ node: second! })).toBe(true);
+	term.render();
+	expect(term.screen()[1]).toContain("same");
+	expect(term.screen()[2]).toContain("later");
+	expect(term.screen().join("\n")).not.toContain("earlier");
+	term.resize(85, 7);
+	expect(term.screen()[1]).toContain("same");
+	expect(term.screen()[2]).toContain("later");
+	expect(term.screen().join("\n")).not.toContain("earlier");
+	expect(term.backend.scroll({ node: term.surface.dock()[0]! })).toBe(false);
+	expect(term.backend.scroll({ node: first! })).toBe(true);
+	term.render();
+	expect(term.screen()[1]).toContain("earlier");
+	expect(term.screen().at(-1)?.trim()).toBe("draft");
+	screen.set("inline");
+	term.render();
+	expect(term.backend.scroll({ node: first! })).toBe(false);
+});
+
+it("interrupts pending gestures outside the strip but not on a second ordinary click", () => {
+	let armed = false;
+	term = createTestTerminal(() => ({ main: <rows lines={["chat"]} /> }), {
+		columns: 100,
+		rows: 5,
+		screen: () => "fullscreen",
+		sidebar: () => ({
+			width: 20,
+			render: () => ["Messages"],
+			onResize() {},
+			onInterrupt: () => {
+				armed = false;
+			},
+		}),
+	});
+	armed = true;
+	mouse(0, 18);
+	expect(armed).toBe(true);
+	for (const cancel of [
+		() => mouse(0, 40),
+		() => mouse(0, 18, "left", "press", ["ctrl"]),
+		() => term.press("escape"),
+		() => term.paste("draft"),
+		() => mouse(0, 19),
+	]) {
+		armed = true;
+		cancel();
+		expect(armed).toBe(false);
+	}
+});
+
 it("restores images beside a sheet in physical columns but masks overlaps in session columns", async () => {
 	const file = "\x1b]1337;File=inline=1;width=2;height=2:AA==\x07";
 	const image = anchoredRows(file, 2);
@@ -225,7 +289,16 @@ it("routes clicks and wheels locally while selection and scrollbar capture cross
 	mouse(0, 68, "left", "drag");
 	mouse(0, 79, "left", "release");
 	expect(copied).toEqual(["ine 15"]);
-	expect(events).toEqual(["left:click:7", "right:click:5:11", "right:click:0:0", "right:up:1:0", "right:down:3:7"]);
+	expect(events).toEqual([
+		"left:click:7",
+		"right:click:5:11",
+		"right:release:5:11",
+		"right:click:0:0",
+		"right:up:1:0",
+		"right:leave:-1:-1",
+		"right:down:3:7",
+		"right:leave:-1:-1",
+	]);
 });
 
 it("routes only sidebar presses to its cells and keeps transcript scrolling, capture and clipboard in document coordinates", () => {
@@ -637,8 +710,20 @@ it("offsets transcript and dock hits but blocks sidebar and underlying widgets b
 			columns: 90,
 			rows: 7,
 			screen: () => "fullscreen",
-			sidebar: () => ({ width: 10, render: () => ["left"], onMouse: () => hits.push("sidebar") }),
-			rightSidebar: () => ({ width: 10, render: () => ["│right"], onMouse: () => hits.push("right") }),
+			sidebar: () => ({
+				width: 10,
+				render: () => ["left"],
+				onMouse: ({ kind }) => {
+					if (kind === "click" || kind === "up" || kind === "down") hits.push("sidebar");
+				},
+			}),
+			rightSidebar: () => ({
+				width: 10,
+				render: () => ["│right"],
+				onMouse: ({ kind }) => {
+					if (kind === "click" || kind === "up" || kind === "down") hits.push("right");
+				},
+			}),
 		},
 	);
 	mouse(0, 10);
@@ -684,7 +769,7 @@ it("gives a fullscreen right sidebar the entire terminal and pointer, then resto
 	mouse(0, 0);
 	mouse(0, 8, "left", "drag");
 	mouse(2, 33, "wheel-down");
-	expect(events).toEqual(["click:0,0", "down:2,33"]);
+	expect(events).toEqual(["click:0,0", "move:0,8", "down:2,33"]);
 	full.set(false);
 	term.resize(80, 4);
 	expect(term.screen()[0]).toStartWith("agents  session");

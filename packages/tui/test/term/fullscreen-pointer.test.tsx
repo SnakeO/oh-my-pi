@@ -4,6 +4,7 @@ import { type Signal, signal } from "@oh-my-pi/pi-tui";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import { createTestTerminal, type TestTerminal, type TestTerminalOptions } from "@oh-my-pi/pi-tui/testing/terminal";
 import { TranscriptWheel } from "../../src/term/transcript-wheel";
+import { PLAIN_THEME } from "../../src/theme/plain";
 
 let term: TestTerminal;
 let copied: string[];
@@ -166,16 +167,23 @@ describe("fullscreen transcript pointer", () => {
 	});
 
 	it("maps a track click and a captured drag outside the gutter to absolute positions and resumes following at the bottom", () => {
-		mount(many);
-		expect(term.screen()[4]).toEndWith("┃");
+		mount(many, {
+			theme: {
+				...PLAIN_THEME,
+				fg: (tone, text) => tone === "error" ? `\x1b[31m${text}\x1b[39m` : tone === "accent" ? `\x1b[34m${text}\x1b[39m` : text,
+			},
+		});
+		const painted = (row: number) => (term.fullscreen() ?? term.rows())[row];
+		expect(painted(4)).toContain("\x1b[31m┃");
 		mouse("press", 0, 19);
 		expect(term.screen()[0]).toStartWith("line 0 ");
 		expect(term.screen()[0]).toEndWith("█");
+		expect(painted(0)).toContain("\x1b[34m█");
 		mouse("drag", 3, 2);
 		expect(term.screen()[0]).toStartWith("line 11 ");
 		mouse("release", 5, 2);
 		expect(term.backend.following).toBe(true);
-		expect(term.screen()[4]).toEndWith("┃");
+		expect(painted(4)).toContain("\x1b[31m┃");
 		expect(copied).toEqual([]);
 	});
 

@@ -2,7 +2,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import type {
 	Extension,
@@ -20,6 +20,7 @@ import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { cfgExtensionTranscriptPresenters } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import { cfgDisplayCollapseCompacted, cfgTuiScreen } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -234,6 +235,84 @@ describe("extension transcript presenters", () => {
 		});
 	/** Spy the host's scrollback replays (rebuilding terminal history). */
 	const replays = () => vi.spyOn(mode.shell.host!, "replayHistory");
+
+	it("jumps to the right side of a compaction for identical prompts without changing the branch or draft", async () => {
+		cfgTuiScreen.set(mode.settings, "fullscreen");
+		cfgDisplayCollapseCompacted.set(settings, true);
+		const { runner } = await installExtensions();
+		const manager = session.sessionManager;
+		const prompt = { role: "user", content: "Same question", timestamp: 10 } as const;
+		const earlier = manager.appendMessage(prompt);
+		appendReply("Earlier answer", 11);
+		for (let i = 0; i < 12; i++) appendReply(`Earlier detail ${i}`, 12 + i);
+		const later = manager.appendMessage({ ...prompt });
+		appendReply("Later answer", 24);
+		manager.appendCompaction("Archived history", undefined, later, 1_000);
+		for (let i = 0; i < 12; i++) appendReply(`Later detail ${i}`, 25 + i);
+		term.resize(90, 16);
+		await startRendered();
+		mode.composer.setText("Unsent draft");
+		await term.settle();
+		expectText(chat(), ["Later answer"], ["Earlier answer"]);
+		const leaf = manager.getLeafId();
+		const modelHistory = manager.buildSessionContext().messages;
+		const ui = runner.getUIContext();
+		const id = manager.getSessionId();
+		expect(await ui.navigateUserMessage!(id, earlier, "jump")).toBe(true);
+		await term.waitFor(rows => rows.some(row => row.includes("Earlier answer")));
+		expectText(screen(), ["Same question"], ["Later answer"]);
+		expect(await ui.navigateUserMessage!(id, later, "jump")).toBe(true);
+		await term.waitFor(rows => rows.some(row => row.includes("Later answer")));
+		expectText(screen(), ["Same question"], ["Earlier answer"]);
+		expect(manager.getLeafId()).toBe(leaf);
+		expect(manager.buildSessionContext().messages).toEqual(modelHistory);
+		expect(mode.composer.text()).toBe("Unsent draft");
+		expect(cfgDisplayCollapseCompacted.get(settings)).toBe(true);
+		await mode.renderInitialMessages();
+		expectText(chat(), ["Later answer"], ["Earlier answer"]);
+	});
+
+	it("expands a hidden worker prompt without using or replacing the parked main transcript", async () => {
+		cfgTuiScreen.set(mode.settings, "fullscreen");
+		const { runner } = await installExtensions();
+		const main = { role: "user", content: "Main question", timestamp: 10 } as const;
+		session.sessionManager.appendMessage(main);
+		await startRendered();
+		const mounted = mode.transcriptBlocks.get(main)!;
+		const child = spawnPresenterChild("JumpChild");
+		try {
+			const manager = child.sessionManager;
+			const hidden = {
+				role: "user",
+				synthetic: true,
+				richText: [],
+				content: "Worker \x1b]0;PWNED\x07automatic\nprompt",
+				timestamp: 10,
+			} as const;
+			const entry = manager.appendMessage(hidden);
+			manager.appendMessage({ role: "user", content: "Worker tail", timestamp: 10 });
+			await mode.focusAgentSession("JumpChild");
+			expectText(chat(), ["Worker tail"], ["Main question", "automatic"]);
+			const ui = runner.getUIContext();
+			const id = manager.getSessionId();
+			expect(ui.listUserMessages!().rows[0]).toEqual({ id: entry, label: "Worker automatic prompt", canRewind: false });
+			expect(await ui.navigateUserMessage!(id, entry, "rewind")).toBe(false);
+			expect(await ui.navigateUserMessage!(id, entry, "jump")).toBe(true);
+			expectText(chat(), ["Worker automatic prompt", "Worker tail"], ["Main question", "PWNED"]);
+			expect(mode.transcriptBlocks.has(main)).toBe(false);
+			const shown = mode.transcriptBlocks.get(hidden)!;
+			expect(mode.shell.transcript.blocks()).toContain(shown);
+
+			await mode.unfocusSession();
+			expectText(chat(), ["Main question"], ["Worker"]);
+			expect(mode.transcriptBlocks.get(main)).toBe(mounted);
+			expect(mode.transcriptBlocks.has(hidden)).toBe(false);
+			expect(shown.node.disposed).toBe(true);
+		} finally {
+			AgentRegistry.global().unregister("JumpChild");
+			await child.dispose();
+		}
+	});
 
 	it("restores the pending steer ahead of a draft when the native queue pill’s Edit is clicked", async () => {
 		mode.compactionQueuedMessages = [{ text: "Check the release", mode: "steer" }];
